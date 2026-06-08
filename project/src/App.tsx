@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import { Building2, Loader2 } from 'lucide-react';
+import React, { useState, useEffect, useCallback } from 'react';
+import { Building2, Loader2, Search } from 'lucide-react';
 import { SearchBar } from './components/SearchBar';
 import { PropertyCard } from './components/PropertyCard';
 import { PropertyModal } from './components/PropertyModal';
@@ -11,15 +11,22 @@ import { Property, SearchFilters } from './types';
 function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [filters, setFilters] = useState<SearchFilters>({});
-  const [filteredProperties, setFilteredProperties] = useState<Property[]>(mockProperties);
+  const [filteredProperties, setFilteredProperties] = useState<Property[]>([]);  // empty — no auto-show
   const [selectedProperty, setSelectedProperty] = useState<Property | null>(null);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isSearching, setIsSearching] = useState(false);
   const [comparisonProperties, setComparisonProperties] = useState<Property[]>([]);
+  const [hasSearched, setHasSearched] = useState(false);  // tracks first search
 
-  const handleSearch = async (query: string) => {
+  const handleSearch = useCallback(async (query: string) => {
     setIsSearching(true);
     setSearchQuery(query);
+    setHasSearched(true);
+
+    // Sync query to URL without a page reload
+    const params = new URLSearchParams(window.location.search);
+    params.set('q', query);
+    window.history.replaceState(null, '', `?${params.toString()}`);
 
     try {
       const parsedFilters = await parseNaturalLanguageQuery(query);
@@ -36,7 +43,7 @@ function App() {
       }
 
       if (parsedFilters.priceMin) {
-        results = results.filter(p => p.price >= parsedFilters.priceMin);
+        results = results.filter(p => p.price >= parsedFilters.priceMin!);
       }
 
       if (parsedFilters.sector) {
@@ -47,6 +54,7 @@ function App() {
         );
       }
 
+      // Sort by amenity overlap
       if (parsedFilters.amenities && parsedFilters.amenities.length > 0) {
         results = results.sort((a, b) => {
           const scoreA = parsedFilters.amenities!.filter(amt =>
@@ -59,12 +67,24 @@ function App() {
         });
       }
 
-      // Calculate match scores and add match reasons
+      // Sort by features overlap (secondary pass — applies on top of amenities sort)
+      if (parsedFilters.features && parsedFilters.features.length > 0) {
+        results = results.sort((a, b) => {
+          const scoreA = parsedFilters.features!.filter(f =>
+            a.features.some(pf => pf.toLowerCase().includes(f.toLowerCase()))
+          ).length;
+          const scoreB = parsedFilters.features!.filter(f =>
+            b.features.some(pf => pf.toLowerCase().includes(f.toLowerCase()))
+          ).length;
+          return scoreB - scoreA;
+        });
+      }
+
+      // Calculate match scores and build match reason strings
       const resultsWithScores = results.map(prop => {
         const matchScore = calculateMatchScore(prop, parsedFilters);
-        let matchReason = '';
-
         const reasons: string[] = [];
+
         if (parsedFilters.bhk && prop.bhk >= parsedFilters.bhk) {
           reasons.push(`${prop.bhk} BHK`);
         }
@@ -75,22 +95,24 @@ function App() {
           const matched = parsedFilters.amenities.filter(amt =>
             prop.amenities.some(am => am.toLowerCase().includes(amt.toLowerCase()))
           );
-          if (matched.length > 0) {
-            reasons.push(matched.slice(0, 2).join(' • '));
-          }
+          if (matched.length > 0) reasons.push(matched.slice(0, 2).join(' • '));
         }
-        if (reasons.length > 0) {
-          matchReason = reasons.join(' • ');
+        // Include matched features in the reason badge
+        if (parsedFilters.features && parsedFilters.features.length > 0) {
+          const matched = parsedFilters.features.filter(f =>
+            prop.features.some(pf => pf.toLowerCase().includes(f.toLowerCase()))
+          );
+          if (matched.length > 0) reasons.push(matched.slice(0, 2).join(' • '));
         }
 
         return {
           ...prop,
           matchScore,
-          matchReason,
+          matchReason: reasons.join(' • '),
         };
       });
 
-      // Sort by match score
+      // Final sort by overall match score
       resultsWithScores.sort((a, b) => (b.matchScore || 0) - (a.matchScore || 0));
 
       setFilteredProperties(resultsWithScores);
@@ -100,7 +122,16 @@ function App() {
     } finally {
       setIsSearching(false);
     }
-  };
+  }, []);
+
+  // On mount: restore search from URL ?q=
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const q = params.get('q');
+    if (q) {
+      handleSearch(q);
+    }
+  }, [handleSearch]);
 
   const handleSelectProperty = (property: Property) => {
     setSelectedProperty(property);
@@ -110,11 +141,8 @@ function App() {
   const handleCompareProperty = (property: Property) => {
     setComparisonProperties(prev => {
       const isSelected = prev.some(p => p.id === property.id);
-      if (isSelected) {
-        return prev.filter(p => p.id !== property.id);
-      } else if (prev.length < 3) {
-        return [...prev, property];
-      }
+      if (isSelected) return prev.filter(p => p.id !== property.id);
+      if (prev.length < 3) return [...prev, property];
       return prev;
     });
   };
@@ -147,15 +175,15 @@ function App() {
           <SearchBar onSearch={handleSearch} isLoading={isSearching} />
         </div>
 
-        {/* Results Header */}
-        {searchQuery && (
+        {/* Results Header — only shown after first search */}
+        {hasSearched && searchQuery && (
           <div className="mb-6">
             <p className="text-gray-600">
               {isSearching ? (
-                <div className="flex items-center gap-2">
+                <span className="flex items-center gap-2">
                   <Loader2 size={20} className="animate-spin text-teal-600" />
                   <span>Searching properties...</span>
-                </div>
+                </span>
               ) : (
                 <span>
                   Found <span className="font-bold text-teal-600">{filteredProperties.length}</span> matching properties
@@ -174,6 +202,7 @@ function App() {
         <div className={`grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 ${
           comparisonProperties.length > 0 ? 'mb-80' : 'mb-8'
         }`}>
+          {/* Case 1: has results */}
           {filteredProperties.length > 0 ? (
             filteredProperties.map(property => (
               <PropertyCard
@@ -184,15 +213,25 @@ function App() {
                 isSelected={comparisonProperties.some(p => p.id === property.id)}
               />
             ))
-          ) : !isSearching && searchQuery ? (
-            <div className="col-span-full text-center py-12">
-              <p className="text-gray-500 text-lg">No properties found matching your criteria.</p>
-              <p className="text-gray-400 text-sm mt-2">Try adjusting your search filters.</p>
+          ) : isSearching ? null /* spinner shown in results header */ : !hasSearched ? (
+            /* Case 2: onboarding — no search yet */
+            <div className="col-span-full flex flex-col items-center justify-center py-20 text-center">
+              <div className="w-20 h-20 bg-teal-50 rounded-full flex items-center justify-center mb-6">
+                <Search size={36} className="text-teal-500" />
+              </div>
+              <h2 className="text-xl font-semibold text-gray-800 mb-2">Find your perfect home</h2>
+              <p className="text-gray-500 text-sm max-w-sm">
+                Describe what you're looking for — BHK, budget, location, or features. Our AI will match the best properties for you.
+              </p>
+              <p className="text-gray-400 text-xs mt-3">
+                Try: <span className="italic">"2BHK in Sector 50 under 80 lakhs with balcony"</span>
+              </p>
             </div>
           ) : (
+            /* Case 3: searched but no results */
             <div className="col-span-full text-center py-12">
-              <p className="text-gray-500 text-lg">Start by describing what you're looking for.</p>
-              <p className="text-gray-400 text-sm mt-2">Use natural language to find your perfect property.</p>
+              <p className="text-gray-500 text-lg">No properties found matching your criteria.</p>
+              <p className="text-gray-400 text-sm mt-2">Try adjusting your search — broader location, higher budget, or fewer filters.</p>
             </div>
           )}
         </div>
